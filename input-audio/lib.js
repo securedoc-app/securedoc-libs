@@ -1,6 +1,8 @@
 /*!
  * Input audio — Web Component nativo "input-audio"
  * Campo de texto con dictado por voz que inserta el texto en la posición del cursor.
+ * Solicita el micrófono con getUserMedia antes de dictar (iframes con sandbox).
+ * Con el atributo "auto-dictate" dicta al enfocar el campo y se detiene al salir.
  * Sin Shadow DOM · Sin dependencias · Sin acceso a datos de la app.
  */
 (function () {
@@ -19,7 +21,13 @@
     "input-audio .ia-status:empty{display:none}",
     "input-audio .ia-mic.is-listening{animation:ia-mic-pulse 1.4s ease-in-out infinite}",
     "@keyframes ia-mic-pulse{0%,100%{box-shadow:0 0 0 0 rgba(220,53,69,.45)}50%{box-shadow:0 0 0 .35rem rgba(220,53,69,0)}}",
-    "@media (prefers-reduced-motion: reduce){input-audio .ia-mic.is-listening{animation:none}}"
+    "input-audio .ia-group{position:relative}",
+    "input-audio .ia-rec{position:absolute;right:3.2rem;top:50%;transform:translateY(-50%);display:none;align-items:center;gap:.25rem;padding:.12rem .4rem;border-radius:1rem;background:#fff;color:#dc3545;font-size:.66rem;font-weight:700;letter-spacing:.04em;line-height:1;pointer-events:none;box-shadow:0 0 0 1px rgba(220,53,69,.28);z-index:2}",
+    "input-audio.is-recording .ia-rec{display:inline-flex}",
+    "input-audio.is-recording .ia-field{padding-right:6rem}",
+    "input-audio .ia-rec-dot{width:.45rem;height:.45rem;border-radius:50%;background:#dc3545;animation:ia-rec-blink 1s ease-in-out infinite}",
+    "@keyframes ia-rec-blink{0%,100%{opacity:1}50%{opacity:.2}}",
+    "@media (prefers-reduced-motion: reduce){input-audio .ia-mic.is-listening{animation:none}input-audio .ia-rec-dot{animation:none}}"
   ].join("\n");
 
   function ensureStyles() {
@@ -70,12 +78,14 @@
       this._micBtn = null;
       this._statusEl = null;
       this._labelEl = null;
+      this._recEl = null;
       this._value = "";
       this._valueSet = false;
       this._caret = 0;
       this._listening = false;
       this._pending = false;
       this._stopReason = null;
+      this._startToken = 0;
       this._recognition = null;
       this._statusTone = "info";
       this._supported = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -86,6 +96,7 @@
       this._onFieldChange = this._onFieldChange.bind(this);
       this._onCaretActivity = this._onCaretActivity.bind(this);
       this._onFieldBlur = this._onFieldBlur.bind(this);
+      this._onFieldFocus = this._onFieldFocus.bind(this);
     }
 
     connectedCallback() {
@@ -209,13 +220,85 @@
       }
 
       this._saveCaret();
+      this._pending = true;
+      this._stopReason = null;
+      this._setStatus("Solicitando micrófono…", "info");
+      this._updateMicState();
 
+      var self = this;
+      var token = ++this._startToken;
+
+      // En iframes con sandbox el reconocimiento no puede pedir el micrófono
+      // por su cuenta. Se solicita primero con getUserMedia y se suelta la
+      // pista; después se inicia el dictado.
+      this._requestMicPermission().then(function (allowed) {
+        if (token !== self._startToken) return;
+        if (!allowed) {
+          self._pending = false;
+          self._updateMicState();
+          return;
+        }
+        self._startRecognition(Ctor);
+      });
+
+      return true;
+    }
+
+    _requestMicPermission() {
+      var devices = null;
+      try { devices = navigator.mediaDevices; } catch (err) { devices = null; }
+      if (!devices || typeof devices.getUserMedia !== "function") return Promise.resolve(true);
+
+      var self = this;
+      var request;
+      try {
+        request = devices.getUserMedia({ audio: true });
+      } catch (err) {
+        self._failMicrophone(err);
+        return Promise.resolve(false);
+      }
+
+      return Promise.resolve(request).then(function (stream) {
+        try {
+          var tracks = stream && typeof stream.getTracks === "function" ? stream.getTracks() : [];
+          tracks.forEach(function (track) {
+            try { track.stop(); } catch (err) { /* pista ya cerrada */ }
+          });
+        } catch (err) { /* sin pistas que cerrar */ }
+        return true;
+      }).catch(function (err) {
+        self._failMicrophone(err);
+        return false;
+      });
+    }
+
+    _failMicrophone(err) {
+      var name = err && err.name ? String(err.name) : "";
+      var message;
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        message = "Permiso de micrófono denegado. Habilítalo para este sitio y vuelve a intentarlo.";
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        message = "No se encontró un micrófono disponible.";
+      } else if (name === "NotReadableError" || name === "TrackStartError") {
+        message = "El micrófono está en uso por otra aplicación.";
+      } else if (name === "SecurityError") {
+        message = "El navegador bloqueó el micrófono. La app debe abrirse por HTTPS y el iframe debe permitir microphone.";
+      } else {
+        message = "No se pudo acceder al micrófono. Revisa el permiso del navegador.";
+      }
+      this._fail("not-allowed", message);
+    }
+
+    _startRecognition(Ctor) {
       var recognition;
       try {
         recognition = new Ctor();
       } catch (err) {
+        this._recognition = null;
+        this._pending = false;
+        this._updateMicState();
         this._fail("start-failed", "No se pudo iniciar el dictado por voz.");
-        return false;
+        return;
       }
 
       recognition.lang = this._resolveLang();
@@ -224,10 +307,6 @@
       recognition.maxAlternatives = 1;
 
       this._recognition = recognition;
-      this._pending = true;
-      this._stopReason = null;
-      this._setStatus("Solicitando micrófono…", "info");
-      this._updateMicState();
 
       var self = this;
 
@@ -235,7 +314,9 @@
         if (self._recognition !== recognition) return;
         self._pending = false;
         self._listening = true;
-        self._setStatus("Escuchando… vuelve a pulsar el micrófono para detener.", "info");
+        self._setStatus(self.hasAttribute("auto-dictate")
+          ? "Grabando… se detiene al salir del campo."
+          : "Escuchando… vuelve a pulsar el micrófono para detener.", "info");
         self._updateMicState();
         self._emit("dictationstart", { lang: recognition.lang });
         self._focusOwnedControl();
@@ -305,18 +386,16 @@
       try {
         recognition.start();
       } catch (err) {
-        this._recognition = null;
+        if (this._recognition === recognition) this._recognition = null;
         this._pending = false;
         this._updateMicState();
         this._fail("start-failed", "No se pudo iniciar el dictado por voz.");
-        return false;
       }
-
-      return true;
     }
 
     stop(reason) {
       this._stopReason = reason || "user";
+      this._startToken++;
       var recognition = this._recognition;
       if (recognition) {
         try {
@@ -333,6 +412,7 @@
       this._pending = false;
       this._listening = false;
       this._updateMicState();
+      if (this._statusTone !== "error") this._setStatus("", "info");
       return this;
     }
 
@@ -354,6 +434,15 @@
       this._field = this._createField();
       this._field.id = "ia-field-" + (++fieldSeq);
       this._group.appendChild(this._field);
+
+      this._recEl = document.createElement("span");
+      this._recEl.className = "ia-rec";
+      this._recEl.setAttribute("aria-hidden", "true");
+      var recDot = document.createElement("span");
+      recDot.className = "ia-rec-dot";
+      this._recEl.appendChild(recDot);
+      this._recEl.appendChild(document.createTextNode("REC"));
+      this._group.appendChild(this._recEl);
 
       this._micBtn = document.createElement("button");
       this._micBtn.type = "button";
@@ -404,6 +493,7 @@
       field.addEventListener("keyup", this._onCaretActivity);
       field.addEventListener("mouseup", this._onCaretActivity);
       field.addEventListener("select", this._onCaretActivity);
+      field.addEventListener("focus", this._onFieldFocus);
       field.addEventListener("focusout", this._onFieldBlur);
     }
 
@@ -413,6 +503,7 @@
       field.removeEventListener("keyup", this._onCaretActivity);
       field.removeEventListener("mouseup", this._onCaretActivity);
       field.removeEventListener("select", this._onCaretActivity);
+      field.removeEventListener("focus", this._onFieldFocus);
       field.removeEventListener("focusout", this._onFieldBlur);
     }
 
@@ -518,6 +609,7 @@
     _updateMicState() {
       if (!this._micBtn) return;
       var active = this._listening || this._pending;
+      this.classList.toggle("is-recording", this._listening);
       this._micBtn.classList.toggle("is-listening", active);
       this._micBtn.classList.toggle("btn-danger", active);
       this._micBtn.classList.toggle("btn-outline-secondary", !active);
@@ -566,8 +658,19 @@
       this._saveCaret();
     }
 
+    _onFieldFocus() {
+      if (!this.hasAttribute("auto-dictate")) return;
+      if (!this._supported) return;
+      if (this._listening || this._pending) return;
+      this.start();
+    }
+
     _onFieldBlur() {
       this._saveCaret();
+      if (this.hasAttribute("auto-dictate") && (this._listening || this._pending)) {
+        this.classList.remove("is-recording");
+        this.stop("blur");
+      }
     }
 
     _saveCaret() {
@@ -673,6 +776,10 @@
       }
     }
   }
+
+  // La librería ya solicita el micrófono antes de iniciar el dictado.
+  InputAudio.prototype.micPermissionHandled = true;
+  InputAudio.prototype.focusDictationHandled = true;
 
   customElements.define("input-audio", InputAudio);
 })();
