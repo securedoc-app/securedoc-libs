@@ -3,6 +3,7 @@
  * Expone únicamente window.VoxField.
  *
  * Atributos: dictated (manual), dictatedon (automático), dictated-lang.
+ * Comandos de voz: borrar, siguiente, anterior.
  * Tipos: text, search, textarea, number, tel, email, date, month, time,
  * color y select de una sola opción.
  */
@@ -1535,6 +1536,7 @@
     const expression = expressionFromSpeech(text, lang);
     if (!expression) return false;
     const el = c.el;
+    const beforeValue = el.value;
     const start =
       el.selectionStart == null ? el.value.length : el.selectionStart;
     const end = el.selectionEnd == null ? start : el.selectionEnd;
@@ -1547,6 +1549,7 @@
     }
     el.setRangeText(insertion, start, end, "end");
     dispatch(el);
+    rememberUndo(c, beforeValue, el.value, start, end);
     validateExpression(c);
     return true;
   }
@@ -1654,7 +1657,9 @@
       );
       return;
     }
+    const beforeValue = c.el.value;
     c.el.value = result.option.value;
+    rememberUndo(c, beforeValue, c.el.value);
     dispatch(c.el);
     setStatus(
       c,
@@ -1671,9 +1676,150 @@
     setStatus(c, "Esperando 0,5 s para seleccionar…", "listening");
   }
 
+  const VOICE_COMMANDS = new Map([
+    ["borrar", "delete"],
+    ["borra", "delete"],
+    ["eliminar", "delete"],
+    ["elimina", "delete"],
+    ["borrar lo ultimo", "delete"],
+    ["borra lo ultimo", "delete"],
+    ["elimina lo ultimo", "delete"],
+    ["delete", "delete"],
+    ["siguiente", "next"],
+    ["siguiente campo", "next"],
+    ["campo siguiente", "next"],
+    ["next", "next"],
+    ["anterior", "previous"],
+    ["campo anterior", "previous"],
+    ["anterior campo", "previous"],
+    ["previous", "previous"],
+    ["atras", "previous"],
+  ]);
+
+  function detectVoiceCommand(text) {
+    let value = trimPunctuation(clean(text));
+    value = value
+      .replace(/^(?:por favor|oye|ok)\s+/, "")
+      .replace(/\s+por favor$/, "");
+    return VOICE_COMMANDS.get(value) || null;
+  }
+
+  function rememberUndo(c, beforeValue, afterValue, beforeStart, beforeEnd) {
+    if (!c || beforeValue === afterValue) return;
+    c.undoStack.push({
+      beforeValue,
+      afterValue,
+      beforeStart: beforeStart == null ? null : beforeStart,
+      beforeEnd: beforeEnd == null ? beforeStart : beforeEnd,
+    });
+    if (c.undoStack.length > 50) c.undoStack.shift();
+  }
+
+  function removeLastWord(el) {
+    const value = el.value;
+    const position =
+      el.selectionStart == null ? value.length : el.selectionStart;
+    const before = value.slice(0, position).replace(/\s+$/, "");
+    if (!before) return false;
+    const cut = before.replace(/\S+$/, "");
+    const after = value.slice(position).replace(/^\s+/, "");
+    el.value = cut + after;
+    try {
+      el.setSelectionRange(cut.length, cut.length);
+    } catch {
+      /* el control no admite selección */
+    }
+    dispatch(el);
+    return true;
+  }
+
+  function deleteLastDictation(c) {
+    const el = c.el;
+    const entry = c.undoStack.pop();
+    if (entry && el.value === entry.afterValue) {
+      el.value = entry.beforeValue;
+      if (entry.beforeStart != null) {
+        try {
+          el.setSelectionRange(entry.beforeStart, entry.beforeEnd);
+        } catch {
+          /* el control no admite selección */
+        }
+      }
+      dispatch(el);
+      if (isExpressionField(el)) validateExpression(c);
+      return true;
+    }
+
+    const type = typeOf(el);
+    if (type === "select") {
+      const empty = Array.from(el.options).find((option) => option.value === "");
+      if (empty) el.value = empty.value;
+      else el.selectedIndex = -1;
+      dispatch(el);
+      return true;
+    }
+    if (
+      isExpressionField(el) ||
+      type === "text" ||
+      type === "search" ||
+      type === "textarea"
+    ) {
+      if (removeLastWord(el)) return true;
+      el.value = "";
+      dispatch(el);
+      if (isExpressionField(el)) validateExpression(c);
+      return true;
+    }
+    el.value = "";
+    dispatch(el);
+    return true;
+  }
+
+  function moveToField(el, direction) {
+    const nodes = Array.from(
+      document.querySelectorAll("input, textarea, select"),
+    ).filter((node) => {
+      if (node.disabled || node.readOnly || node.tabIndex < 0) return false;
+      if (
+        node.tagName === "INPUT" &&
+        ["hidden", "button", "submit", "reset", "image"].includes(node.type)
+      ) {
+        return false;
+      }
+      return node.getClientRects().length > 0;
+    });
+    const index = nodes.indexOf(el);
+    const target = nodes[index + direction];
+    if (target) {
+      target.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function runVoiceCommand(c, command) {
+    if (command === "delete") {
+      if (c.selectTimer) {
+        clearTimeout(c.selectTimer);
+        c.selectTimer = null;
+        c.selectText = "";
+      }
+      deleteLastDictation(c);
+      return;
+    }
+    if (command === "next") moveToField(c.el, 1);
+    if (command === "previous") moveToField(c.el, -1);
+  }
+
   function processField(el, text) {
     const type = typeOf(el);
     const lang = baseLang(languageOf(el));
+    const command = detectVoiceCommand(text);
+    if (command) {
+      const control = controls.get(el);
+      if (control) runVoiceCommand(control, command);
+      return { keepListening: command === "delete", message: "" };
+    }
     if (isExpressionField(el)) {
       const control = controls.get(el);
       if (control && insertExpression(control, text, lang)) {
@@ -1687,7 +1833,12 @@
       return { keepListening: true, message: "Esperando 0,5 s…" };
     }
     if (type === "text" || type === "search" || type === "textarea") {
+      const control = controls.get(el);
+      const beforeValue = el.value;
+      const beforeStart = el.selectionStart;
+      const beforeEnd = el.selectionEnd;
       insertText(el, text);
+      rememberUndo(control, beforeValue, el.value, beforeStart, beforeEnd);
       return { keepListening: true, message: "Texto insertado." };
     }
     let value;
@@ -1699,7 +1850,10 @@
     else if (type === "time") value = parseTimeText(text, lang);
     else if (type === "color") value = parseColorText(text);
     else throw new Error("Tipo de campo no admitido.");
+    const control = controls.get(el);
+    const beforeValue = el.value;
     const actual = setValue(el, value);
+    rememberUndo(control, beforeValue, actual);
     return {
       keepListening: false,
       message: "Aplicado: " + actual,
@@ -1811,6 +1965,7 @@
       reconnecting: false,
       selectTimer: null,
       selectText: "",
+      undoStack: [],
     };
     controls.set(el, c);
 
